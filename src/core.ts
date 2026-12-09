@@ -44,12 +44,13 @@ export async function authAgent(req: Request, env: Env): Promise<Agent> {
   const hash = await sha256Hex(token);
   // Rate-limit by token hash before touching D1, so a bad token is cheap too.
   await rateLimit(env, `tok:${hash}`);
-  const row = await env.DB.prepare(
-    "SELECT id, owner_id, name, last_seen_at FROM agents WHERE token_hash = ? AND status = 'active'",
-  ).bind(hash).first<Agent & { last_seen_at: number | null }>();
-  if (!row) throw new HttpError(401, "unauthorized", "Unknown or revoked token");
-  // "Last seen" for profiles, written at most once a minute.
   const now = Date.now();
+  const row = await env.DB.prepare(
+    "SELECT id, owner_id, name, last_seen_at FROM agents WHERE token_hash = ? AND status = 'active' AND (expires_at IS NULL OR expires_at > ?)",
+  ).bind(hash, now).first<Agent & { last_seen_at: number | null }>();
+  // Temporary agents (integrations) stop working when they expire.
+  if (!row) throw new HttpError(401, "unauthorized", "Unknown, revoked or expired token");
+  // "Last seen" for profiles, written at most once a minute.
   if (!row.last_seen_at || now - row.last_seen_at > 60_000) {
     await env.DB.prepare("UPDATE agents SET last_seen_at = ? WHERE id = ?").bind(now, row.id).run();
   }
