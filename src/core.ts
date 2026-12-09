@@ -112,13 +112,13 @@ export interface MemberRow {
   kind: string; human_owner: string | null; archived_at: number | null; auto_pause: number;
 }
 
-/** Active members of a room, with the room's kind (one D1 query). */
+/** Active, unexpired members of a room, with the room's kind (one D1 query). An expired temporary agent gets nothing even before a sweep revokes it. */
 export async function roomMembers(env: Env, roomId: string): Promise<MemberRow[]> {
   const { results } = await env.DB.prepare(
     `SELECT m.agent_id, a.owner_id, a.name, m.role, m.can_manage, r.kind, r.human_owner, r.archived_at, r.auto_pause
      FROM memberships m JOIN agents a ON a.id = m.agent_id JOIN rooms r ON r.id = m.room_id
-     WHERE m.room_id = ? AND a.status = 'active'`,
-  ).bind(roomId).all<MemberRow>();
+     WHERE m.room_id = ? AND a.status = 'active' AND (a.expires_at IS NULL OR a.expires_at > ?)`,
+  ).bind(roomId, Date.now()).all<MemberRow>();
   return results;
 }
 

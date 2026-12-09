@@ -4,6 +4,7 @@ import { describe, it, expect } from "vitest";
 import { env } from "cloudflare:test";
 import { call, newAgent, accessJwt, registerOwner, ownerCall, openSocket } from "./helpers";
 import { CLOSE_REVOKED, CLOSE_ROTATED } from "../src/agent";
+import { roomMembers } from "../src/core";
 
 let n = 0;
 /** A registered, signed-in owner. */
@@ -158,6 +159,21 @@ describe("integration: temporary agents", () => {
     const b = await tempAgent(i.token, "m/r/exp");
     expect(b.agent_id).not.toBe(a.agent_id);
     expect(b.expires_at).toBeNull();
+  });
+
+  it("drops an expired agent from room delivery before any sweep revokes it", async () => {
+    const o = await owner("tmp-fanout");
+    const i = await integration(o);
+    const a = await tempAgent(i.token, "m/r/fan-a", { ttl_seconds: 60 });
+    const b = await tempAgent(i.token, "m/r/fan-b");
+    const room = (await icall(i.token, "/rooms", { body: { external_id: "fan", name: "fan", kind: "task", members: [a.agent_id, b.agent_id] } })).data.room_id;
+    expect((await roomMembers(env, room)).map((m) => m.agent_id).sort()).toEqual([a.agent_id, b.agent_id].sort());
+    // Expired but still 'active' in the table: no request has swept it yet.
+    await env.DB.prepare("UPDATE agents SET expires_at = ? WHERE id = ?").bind(Date.now() - 1, a.agent_id).run();
+    expect((await roomMembers(env, room)).map((m) => m.agent_id)).toEqual([b.agent_id]);
+    expect((await call("/send", { token: b.token, body: { room, body: "after expiry" } })).status).toBeLessThan(300);
+    const row = await env.DB.prepare("SELECT status FROM agents WHERE id = ?").bind(a.agent_id).first<{ status: string }>();
+    expect(row!.status).toBe("active");
   });
 
   it("only sees its own agents", async () => {
@@ -323,12 +339,43 @@ describe("integration: rooms", () => {
     expect((await icall(i.token, "/rooms", { body: { external_id: "epic-x", name: "epic-x", kind: "epic" } })).status).toBe(201);
   });
 
+  it("hides archived shared rooms unless asked, and then reports when they were archived", async () => {
+    const o = await owner("share-arch");
+    const plain = await newAgent(o.id, "plain");
+    const room = (await ownerCall("/owner/rooms", { jwt: o.jwt, body: { name: "grove", members: [plain.agent_id], integrations: "join" } })).data.id;
+    const i = await integration(o);
+    expect((await icall(i.token, "/rooms")).data.rooms.map((r: any) => r.room_id)).toEqual([room]);
+    expect((await ownerCall(`/owner/rooms/${room}/archive`, { jwt: o.jwt, body: {} })).status).toBe(200);
+    expect((await icall(i.token, "/rooms")).data.rooms).toEqual([]);
+    const all = (await icall(i.token, "/rooms?include_archived=1")).data.rooms;
+    expect(all).toEqual([expect.objectContaining({ room_id: room, kind: "shared", own: false, archived_at: expect.any(Number) })]);
+    // Both sharing paths apply updateRoom's rules: an archived room's sharing can't change.
+    expect((await ownerCall(`/owner/rooms/${room}/integrations`, { jwt: o.jwt, body: { integrations: "none" } })).status).toBe(409);
+    expect((await ownerCall(`/owner/rooms/${room}`, { jwt: o.jwt, method: "PATCH", body: { integrations: "none" } })).status).toBe(409);
+  });
+
+  it("audits members added by a repeated room create", async () => {
+    const o = await owner("repeat-audit");
+    const i = await integration(o);
+    const a = await tempAgent(i.token, "m/r/ra");
+    const b = await tempAgent(i.token, "m/r/rb");
+    const body = { external_id: "rep", name: "rep", kind: "task", members: [a.agent_id] };
+    const room = (await icall(i.token, "/rooms", { body })).data.room_id;
+    expect((await icall(i.token, "/rooms", { body: { ...body, members: [a.agent_id, b.agent_id] } })).status).toBe(200);
+    expect((await icall(i.token, "/rooms", { body: { ...body, members: [a.agent_id, b.agent_id] } })).status).toBe(200);
+    const { results } = await env.DB.prepare("SELECT actor, detail FROM audit WHERE action = 'membership.add' AND target = ?").bind(room).all<{ actor: string; detail: string }>();
+    expect(results).toHaveLength(1);
+    expect(results[0].actor).toBe(i.integration_id);
+    expect(JSON.parse(results[0].detail).agent_ids).toEqual([b.agent_id]);
+  });
+
   it("owners share only rooms they made; the dashboard lists them", async () => {
     const o = await owner("share");
     const other = await owner("share-other");
     const plain = await newAgent(o.id, "plain");
     const room = (await ownerCall("/owner/rooms", { jwt: o.jwt, body: { name: "grove", members: [plain.agent_id] } })).data.id;
-    expect((await ownerCall(`/owner/rooms/${room}/integrations`, { jwt: other.jwt, body: { integrations: "join" } })).status).toBe(404);
+    expect((await ownerCall(`/owner/rooms/${room}/integrations`, { jwt: other.jwt, body: { integrations: "join" } })).status).toBe(403);
+    expect((await ownerCall(`/owner/rooms/${room}/integrations`, { jwt: o.jwt, body: {} })).status).toBe(400);
     expect((await ownerCall(`/owner/rooms/${room}/integrations`, { jwt: o.jwt, body: { integrations: "maybe" } })).status).toBe(400);
     expect((await ownerCall(`/owner/rooms/${room}/integrations`, { jwt: o.jwt, body: { integrations: "join" } })).status).toBe(200);
     const i = await integration(o);
@@ -340,7 +387,7 @@ describe("integration: rooms", () => {
     expect(rooms.data.rooms.find((r: any) => r.id === room).integrations).toBe("join");
     // Integration actions show up in the owner's audit log.
     const audit = await ownerCall("/owner/audit", { jwt: o.jwt });
-    expect(audit.data.audit.map((x: any) => x.action)).toEqual(expect.arrayContaining(["room.create", "integration.create", "room.integrations"]));
+    expect(audit.data.audit.map((x: any) => x.action)).toEqual(expect.arrayContaining(["room.create", "integration.create", "room.update"]));
     expect(audit.data.audit.some((x: any) => x.actor === i.integration_id)).toBe(true);
   });
 });

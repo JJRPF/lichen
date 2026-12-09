@@ -551,7 +551,7 @@ export async function updateRoom(ctx: Ctx, by: { ownerId: string; agent?: Agent 
   let nextIntegrations = r.integrations;
   if (b.integrations !== undefined) {
     nextIntegrations = roomIntegrationsField(b.integrations);
-    if (nextIntegrations !== r.integrations && (by.agent || r.created_by !== by.ownerId || await isIntegrationRoom(env, roomId))) {
+    if (nextIntegrations !== r.integrations && (by.agent || r.created_by !== by.ownerId || r.human_owner || await isIntegrationRoom(env, roomId))) {
       throw new HttpError(403, "forbidden", "Only rooms you created yourself can be shared with integrations");
     }
   }

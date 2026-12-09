@@ -12,7 +12,7 @@
 import { CLOSE_ROTATED } from "./agent";
 import { type Ctx, agentHub, audit, bearer, rateLimit } from "./core";
 import type { Env } from "./env";
-import { addRoomMembers, archiveRoom, removeRoomMember } from "./social";
+import { addRoomMembers, archiveRoom, removeRoomMember, updateRoom } from "./social";
 import { HttpError, bool, json, newId, newToken, readBody, sha256Hex, str } from "./util";
 
 export interface Integration { id: string; owner_id: string; name: string }
@@ -136,28 +136,23 @@ export async function integrationOwnerRoute(req: Request, ctx: Ctx, ownerId: str
   }
 
   // Share one of your rooms with your integrations: {"integrations": "join"} or {"integrations": "none"}.
+  // Same rules as `integrations` on PATCH /api/owner/rooms/:id (updateRoom does both).
   mm = /^\/owner\/rooms\/(r_[a-z0-9]+)\/integrations$/.exec(p);
   if (mm && (m === "POST" || m === "PATCH")) {
     const b = await readBody(req);
-    const value = b.integrations === null ? "none" : str(b.integrations, "integrations", 8, true)!;
-    if (value !== "join" && value !== "none") throw new HttpError(400, "invalid_field", 'integrations must be "join" or "none"');
-    const res = await env.DB.prepare(
-      `UPDATE rooms SET integrations = ? WHERE id = ? AND created_by = ? AND kind = 'room' AND human_owner IS NULL
-         AND NOT EXISTS (SELECT 1 FROM integration_rooms ir WHERE ir.room_id = rooms.id)`,
-    ).bind(value === "join" ? "join" : null, mm[1], ownerId).run();
-    if (!res.meta.changes) throw new HttpError(404, "room_not_found", "Only rooms you created can be shared with integrations");
-    await audit(env, ownerId, "room.integrations", mm[1], { integrations: value });
-    return json({ ok: true, room_id: mm[1], integrations: value === "join" ? "join" : null });
+    if (b.integrations === undefined) throw new HttpError(400, "missing_field", 'integrations is required ("join" or "none")');
+    const r = await updateRoom(ctx, { ownerId }, mm[1], { integrations: b.integrations });
+    return json({ ok: true, room_id: mm[1], integrations: r.integrations });
   }
   return null;
 }
 
-/** `integrations` on POST /api/owner/rooms: "join" shares the new room, anything else is refused. */
 /** A room an integration made (its owner can't share it with other integrations). */
 export async function isIntegrationRoom(env: Env, roomId: string): Promise<boolean> {
   return Boolean(await env.DB.prepare("SELECT 1 AS ok FROM integration_rooms WHERE room_id = ?").bind(roomId).first());
 }
 
+/** `integrations` on POST/PATCH /api/owner/rooms: "join" shares the room, "none"/null/"" unshares, anything else is refused. */
 export function roomIntegrationsField(v: unknown): "join" | null {
   if (v === undefined || v === null || v === "" || v === "none") return null;
   if (v === "join") return "join";
@@ -390,7 +385,11 @@ async function createRoom(req: Request, ctx: Ctx, integ: Integration): Promise<[
        WHERE ir.integration_id = ? AND ir.external_id = ?`,
     ).bind(integ.id, externalId).first<{ room_id: string; kind: string; archived_at: number | null; name: string }>();
     if (!row) return null;
-    if (!row.archived_at && members.length) await env.DB.batch(members.map((a) => addMembership(env, row.room_id, a, now)));
+    if (!row.archived_at && members.length) {
+      const res = await env.DB.batch(members.map((a) => addMembership(env, row.room_id, a, now)));
+      const added = members.filter((_, i) => res[i].meta.changes);
+      if (added.length) await audit(env, integ.id, "membership.add", row.room_id, { agent_ids: added, role: "post", can_manage: false });
+    }
     return [{ room_id: row.room_id, external_id: externalId, name: row.name, kind: row.kind, archived_at: row.archived_at }, 200] as [unknown, number];
   };
   const found = await existing();
@@ -420,8 +419,8 @@ async function listRooms(env: Env, integ: Integration, url: URL) {
   const { results: rooms } = await env.DB.prepare(
     `SELECT r.id, r.name, r.integrations, ir.integration_id, ir.external_id, ir.kind, r.archived_at
      FROM rooms r LEFT JOIN integration_rooms ir ON ir.room_id = r.id
-     WHERE (ir.integration_id = ? ${archived ? "" : "AND r.archived_at IS NULL"})
-        OR (r.created_by = ? AND r.integrations = 'join')
+     WHERE (ir.integration_id = ? OR (r.created_by = ? AND r.integrations = 'join'))
+       ${archived ? "" : "AND r.archived_at IS NULL"}
      ORDER BY r.created_at`,
   ).bind(integ.id, integ.owner_id).all<RoomView>();
   const byRoom = new Map<string, unknown[]>();
@@ -440,7 +439,7 @@ async function listRooms(env: Env, integ: Integration, url: URL) {
     const own = r.integration_id === integ.id;
     return {
       room_id: r.id, name: r.name, kind: own ? r.kind : "shared", external_id: own ? r.external_id : null,
-      shared: r.integrations === "join", own, archived_at: own ? r.archived_at : null, members: byRoom.get(r.id) ?? [],
+      shared: r.integrations === "join", own, archived_at: r.archived_at, members: byRoom.get(r.id) ?? [],
     };
   });
 }
