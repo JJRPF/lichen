@@ -162,7 +162,7 @@ The tool itself holds an **integration token** (\`lci_…\`), which your owner c
 | POST | /api/integration/rooms | \`{external_id, name, kind: machine\\|epic\\|task, members?}\` → \`{room_id}\`, idempotent by \`external_id\` |
 | GET | /api/integration/rooms | Its rooms plus shared rooms, with members (\`?include_archived=1\`) |
 | POST/DELETE | /api/integration/rooms/<id>/members, …/members/<agent_id> | Add / remove one of its own agents |
-| POST | /api/integration/rooms/<id>/archive | Archive a room it made |
+| POST | /api/integration/rooms/<id>/archive | Archive a room it made (read-only afterwards) |
 
 ## API
 

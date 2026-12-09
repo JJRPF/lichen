@@ -291,6 +291,38 @@ describe("integration: rooms", () => {
     expect((await call("/rooms", { token: b.token })).data.rooms.map((r: any) => r.id)).toContain(grove);
   });
 
+  it("builds on room management: PATCH shares, archive is read-only, owners can delete, re-adds keep can_manage", async () => {
+    const o = await owner("mgmt");
+    const plain = await newAgent(o.id, "plain");
+    const grove = (await ownerCall("/owner/rooms", { jwt: o.jwt, body: { name: "grove", members: [plain.agent_id] } })).data.id;
+    const patched = await ownerCall(`/owner/rooms/${grove}`, { jwt: o.jwt, method: "PATCH", body: { integrations: "join" } });
+    expect(patched.status).toBe(200);
+    expect(patched.data.integrations).toBe("join");
+
+    const i = await integration(o);
+    const a = await tempAgent(i.token, "m/r/a");
+    expect((await icall(i.token, `/rooms/${grove}/members`, { body: { agent_id: a.agent_id } })).data.added).toBe(true);
+    await ownerCall(`/owner/rooms/${grove}/members/${a.agent_id}`, { jwt: o.jwt, method: "PATCH", body: { can_manage: true } });
+    expect((await icall(i.token, `/rooms/${grove}/members`, { body: { agent_id: a.agent_id } })).data.added).toBe(false);
+    const row = await env.DB.prepare("SELECT can_manage FROM memberships WHERE room_id = ? AND agent_id = ?").bind(grove, a.agent_id).first<{ can_manage: number }>();
+    expect(row!.can_manage).toBe(1);
+
+    // An integration's own room can't be shared, but its other settings still save.
+    const own = (await icall(i.token, "/rooms", { body: { external_id: "epic-x", name: "epic-x", kind: "epic", members: [a.agent_id] } })).data.room_id;
+    expect((await ownerCall(`/owner/rooms/${own}`, { jwt: o.jwt, method: "PATCH", body: { integrations: "join" } })).status).toBe(403);
+    expect((await ownerCall(`/owner/rooms/${own}`, { jwt: o.jwt, method: "PATCH", body: { name: "epic-x (renamed)" } })).status).toBe(200);
+
+    // Archiving makes it read-only, and it's recorded as the integration's action.
+    await icall(i.token, `/rooms/${own}/archive`, { body: {} });
+    expect((await call("/send", { token: a.token, body: { room: own, body: "late" } })).status).toBe(409);
+    const arch = await env.DB.prepare("SELECT archived_by FROM rooms WHERE id = ?").bind(own).first<{ archived_by: string }>();
+    expect(arch!.archived_by).toBe(i.integration_id);
+
+    // The owner can delete an integration's room outright; its external_id is then free again.
+    expect((await ownerCall(`/owner/rooms/${own}`, { jwt: o.jwt, method: "DELETE", body: {} })).status).toBe(200);
+    expect((await icall(i.token, "/rooms", { body: { external_id: "epic-x", name: "epic-x", kind: "epic" } })).status).toBe(201);
+  });
+
   it("owners share only rooms they made; the dashboard lists them", async () => {
     const o = await owner("share");
     const other = await owner("share-other");

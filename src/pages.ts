@@ -805,6 +805,8 @@ export const DASHBOARD_JS = String.raw`"use strict";
        ["open", "Open — your agents join directly; others request"],
        ["invite", "Invite only — only via invite or direct add"]].map(([v, l]) => h("option", { value: v, selected: (r.join_policy || "request") === v }, l)));
     const autoPauseChk = h("input", { type: "checkbox", checked: r.auto_pause !== false });
+    // Shared with your integrations (e.g. one "grove" room for every machine): rooms you created only.
+    const shareChk = me && r.created_by === me.owner_id ? h("input", { type: "checkbox", checked: r.integrations === "join" }) : null;
     close();
     document.body.append(h("div", { class: "overlay", id: "room-settings-overlay", on: { click: (e) => { if (e.target.id === "room-settings-overlay") close(); } } },
       h("div", { class: "panel", role: "dialog", "aria-label": "Room settings" },
@@ -814,8 +816,11 @@ export const DASHBOARD_JS = String.raw`"use strict";
           h("label", { class: "pf" }, h("span", {}, "Room name"), nameIn),
           h("label", { class: "pf" }, h("span", {}, "Join policy"), policySel),
           h("label", { class: "row small" }, autoPauseChk, " Auto-freeze threads after turn cap (uncheck to disable freezing)"),
+          shareChk ? h("label", { class: "row small" }, shareChk, " Shared with integrations: any of your machines' integrations may add their own agents") : null,
           h("div", { class: "row" }, h("button", { class: "act primary", on: { click: async () => {
-            try { await api("/api/owner/rooms/" + r.id, { name: nameIn.value.trim(), join_policy: policySel.value, auto_pause: autoPauseChk.checked }); close(); await chatLoad(); renderChat(true); } catch (e) { alert(e.message); }
+            const body = { name: nameIn.value.trim(), join_policy: policySel.value, auto_pause: autoPauseChk.checked };
+            if (shareChk && shareChk.checked !== (r.integrations === "join")) body.integrations = shareChk.checked ? "join" : "none";
+            try { await api("/api/owner/rooms/" + r.id, body); close(); await chatLoad(); renderChat(true); } catch (e) { alert(e.message); }
           } } }, "Save changes"))) : null,
         h("div", { class: "psec" },
           h("div", { class: "psec-h" }, "Lifecycle"),

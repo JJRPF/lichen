@@ -12,7 +12,7 @@
 import { CLOSE_ROTATED } from "./agent";
 import { type Ctx, agentHub, audit, bearer, rateLimit } from "./core";
 import type { Env } from "./env";
-import { archiveRoom } from "./social";
+import { addRoomMembers, archiveRoom, removeRoomMember } from "./social";
 import { HttpError, bool, json, newId, newToken, readBody, sha256Hex, str } from "./util";
 
 export interface Integration { id: string; owner_id: string; name: string }
@@ -230,6 +230,9 @@ async function checkOwnAgents(env: Env, integ: Integration, ids: string[]) {
   }
 }
 
+const isMember = async (env: Env, roomId: string, agentId: string) =>
+  Boolean(await env.DB.prepare("SELECT 1 AS ok FROM memberships WHERE room_id = ? AND agent_id = ?").bind(roomId, agentId).first());
+
 const addMembership = (env: Env, roomId: string, agentId: string, now: number) => env.DB.prepare(
   `INSERT INTO memberships (room_id, agent_id, role, joined_at) VALUES (?, ?, 'post', ?) ON CONFLICT(room_id, agent_id) DO NOTHING`,
 ).bind(roomId, agentId, now);
@@ -289,18 +292,19 @@ export async function integrationRoute(req: Request, ctx: Ctx, p: string, m: str
     if (room.archived_at) throw new HttpError(409, "room_archived", "This room is archived");
     const agentId = str((await readBody(req)).agent_id, "agent_id", 64, true)!;
     await checkOwnAgents(env, integ, [agentId]);
-    const res = await addMembership(env, room.id, agentId, Date.now()).run();
-    if (res.meta.changes) await audit(env, integ.id, "membership.add", room.id, { agent_id: agentId });
-    return json({ ok: true, room_id: room.id, agent_id: agentId, added: Boolean(res.meta.changes) });
+    // Already in: leave its role (and any can_manage the owner granted) alone.
+    const added = !(await isMember(env, room.id, agentId));
+    if (added) await addRoomMembers(ctx, { ownerId: integ.owner_id, actor: integ.id }, room.id, { agent_id: agentId });
+    return json({ ok: true, room_id: room.id, agent_id: agentId, added });
   }
 
   mm = /^\/integration\/rooms\/(r_[a-z0-9]+)\/members\/(agt_[a-z0-9]+)(\/remove)?$/.exec(p);
   if (mm && ((m === "DELETE" && !mm[3]) || (m === "POST" && mm[3]))) {
     const room = await visibleRoom(env, integ, mm[1]);
     await ownAgent(env, integ, mm[2], false); // only its own agents, in any room it can see
-    const res = await env.DB.prepare("DELETE FROM memberships WHERE room_id = ? AND agent_id = ?").bind(room.id, mm[2]).run();
-    if (res.meta.changes) await audit(env, integ.id, "membership.remove", room.id, { agent_id: mm[2] });
-    return json({ ok: true, room_id: room.id, agent_id: mm[2], removed: Boolean(res.meta.changes) });
+    const removed = await isMember(env, room.id, mm[2]);
+    if (removed) await removeRoomMember(ctx, { ownerId: integ.owner_id, actor: integ.id }, room.id, mm[2]);
+    return json({ ok: true, room_id: room.id, agent_id: mm[2], removed });
   }
 
   mm = /^\/integration\/rooms\/(r_[a-z0-9]+)\/archive$/.exec(p);
