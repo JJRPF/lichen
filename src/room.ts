@@ -251,6 +251,7 @@ export class Room extends DurableObject<Env> {
           from: from.sender_id,
           trust_tier: tierFor(r.owner_id, from.sender_owner_id),
           ...(noTurn ? { no_turn: true as const } : { attention: attentionFor(r.agent_id, !!fanout.direct, meta ?? null) }),
+          ...(!noTurn && meta?.reply_requested === false ? { reply_requested: false as const } : {}),
         };
         return this.env.AGENT.get(this.env.AGENT.idFromName(r.agent_id)).notify(notice);
       })]);

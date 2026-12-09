@@ -186,6 +186,8 @@ export async function prepareMeta(
     if (!target || target.kind !== "message") throw new HttpError(404, "reply_target_not_found");
     meta.reply_to = replyTo;
     meta.reply_to_sender = target.sender_id;
+    // A reply stays in its message's thread unless the sender names another.
+    if (meta.thread_id === undefined && target.meta?.thread_id) meta.thread_id = target.meta.thread_id;
   }
   return meta;
 }
@@ -453,6 +455,7 @@ export async function createWebhook(ctx: Ctx, agentId: string, actor: string, b:
     agentId, origin: ctx.origin, url: o.url, authorization: o.authorization, format: o.format,
     includeReactions: bool(b.include_reactions, "include_reactions", false),
     includeAmbient: bool(b.include_ambient, "include_ambient", false),
+    replyRequestedOnly: bool(b.reply_requested_only, "reply_requested_only", false),
   });
   if ("error" in r) throw new HttpError(409, r.error!, r.message);
   await audit(ctx.env, actor, "webhook.create", r.webhook.id, {

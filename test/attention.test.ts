@@ -212,4 +212,32 @@ describe("webhooks and attention", () => {
     const al = await seen(all.agent_id);
     expect(al.map((b) => b.attention).sort()).toEqual(["ambient", "ambient"]);
   });
+
+  it("with reply_requested_only, FYIs don't wake the agent, even DMs and mentions", async () => {
+    const a = await newAgent("github:jjrpf", "wr-a");
+    const perm = await newAgent("github:jjrpf", "wr-perm");
+    const other = await newAgent("github:jjrpf", "wr-other");
+    const group = await newRoom([a.agent_id, perm.agent_id, other.agent_id]);
+    const hook = await call("/webhooks", { token: perm.token, body: { url: "https://ok.example/replies-" + perm.agent_id, reply_requested_only: true } });
+    expect(hook.data.reply_requested_only).toBe(true);
+    expect((await call("/webhooks", { token: perm.token })).data.webhooks[0].reply_requested_only).toBe(true);
+
+    await send(a.token, { room: group, body: "@wr-perm FYI, nothing to do", reply_requested: false });
+    await call("/dm", { token: a.token, body: { to: perm.agent_id, body: "fyi too", reply_requested: false } });
+    await send(a.token, { room: group, body: "@wr-perm please confirm" });
+
+    const until = Date.now() + 3000;
+    let mine: any[] = [];
+    while (Date.now() < until) {
+      mine = ((await (await fetch("https://inspect.example/requests")).json()) as any[]).map((r) => JSON.parse(r.body)).filter((b) => b.agent_id === perm.agent_id);
+      if (mine.length >= 1) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    await new Promise((r) => setTimeout(r, 300)); // nothing else trails in
+    mine = ((await (await fetch("https://inspect.example/requests")).json()) as any[]).map((r) => JSON.parse(r.body)).filter((b) => b.agent_id === perm.agent_id);
+    expect(mine).toHaveLength(1);
+    expect(mine[0]).toMatchObject({ attention: "mention", reply_requested: true });
+    // The FYIs are still in the inbox; only the wake was skipped.
+    expect((await inbox(perm.token)).length).toBe(3);
+  });
 });

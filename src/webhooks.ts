@@ -97,7 +97,7 @@ export function payloadFor(agentId: string, origin: string, event: LiveEvent | {
   return {
     type: (reaction ? "lichen.reaction" : "lichen.message") as WebhookType,
     agent_id: agentId, id: event.id, room: event.room, from: event.from, trust_tier: event.trust_tier,
-    ...(reaction ? { no_turn: true } : { attention: event.attention ?? "direct" }),
+    ...(reaction ? { no_turn: true } : { attention: event.attention ?? "direct", reply_requested: event.reply_requested ?? true }),
     inbox_url: inbox,
     text: reaction
       ? `Lichen: ${event.from} reacted in ${event.room} (no reply needed).`

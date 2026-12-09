@@ -28,6 +28,8 @@ export interface WebhookInfo {
   format: WebhookFormat;
   include_reactions: boolean;
   include_ambient: boolean;
+  /** Skip messages whose sender set reply_requested: false (FYIs), even direct ones. */
+  reply_requested_only: boolean;
   authorization: "set" | null;
   created_at: number;
   status: "active" | "disabled";
@@ -42,7 +44,7 @@ export interface WebhookInfo {
 
 type WebhookRow = {
   id: string; url: string; secret: string; auth: string | null; origin: string; agent_id: string;
-  include_reactions: number; include_ambient: number; created_at: number; disabled_at: number | null; last_status: number | null;
+  include_reactions: number; include_ambient: number; reply_requested_only: number; created_at: number; disabled_at: number | null; last_status: number | null;
   last_error: string | null; last_at: number | null; failures: number; delivered: number;
   format: WebhookFormat; last_fire_at: number | null;
 };
@@ -89,6 +91,8 @@ export class AgentSocket extends DurableObject<Env> {
     // 0.10: Claude Code routine webhooks (batched wakes).
     if (!cols.includes("format")) this.sql.exec("ALTER TABLE webhooks ADD COLUMN format TEXT NOT NULL DEFAULT 'standard'");
     if (!cols.includes("last_fire_at")) this.sql.exec("ALTER TABLE webhooks ADD COLUMN last_fire_at INTEGER");
+    // 0.12: permanent agents in busy rooms wake only when someone wants an answer.
+    if (!cols.includes("reply_requested_only")) this.sql.exec("ALTER TABLE webhooks ADD COLUMN reply_requested_only INTEGER NOT NULL DEFAULT 0");
   }
 
   /** WebSocket upgrade, forwarded by the Worker after it checked the token. */
@@ -129,7 +133,7 @@ export class AgentSocket extends DurableObject<Env> {
 
   async addWebhook(opts: {
     agentId: string; origin: string; url: string; authorization?: string; format?: WebhookFormat;
-    includeReactions: boolean; includeAmbient?: boolean;
+    includeReactions: boolean; includeAmbient?: boolean; replyRequestedOnly?: boolean;
   }) {
     // Errors are returned, not thrown: HttpError doesn't survive the RPC boundary.
     const active = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM webhooks").one().n;
@@ -141,10 +145,11 @@ export class AgentSocket extends DurableObject<Env> {
     const secret = newWebhookSecret();
     const now = Date.now();
     this.sql.exec(
-      `INSERT INTO webhooks (id, url, secret, auth, origin, agent_id, include_reactions, include_ambient, format, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO webhooks (id, url, secret, auth, origin, agent_id, include_reactions, include_ambient, reply_requested_only, format, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id, opts.url, secret, opts.authorization ?? null, opts.origin, opts.agentId,
-      opts.format === "claude_routine" ? 0 : opts.includeReactions ? 1 : 0, opts.includeAmbient ? 1 : 0, opts.format ?? "standard", now,
+      opts.format === "claude_routine" ? 0 : opts.includeReactions ? 1 : 0, opts.includeAmbient ? 1 : 0, opts.replyRequestedOnly ? 1 : 0,
+      opts.format ?? "standard", now,
     );
     // Routine fires aren't signed (the bearer token authenticates), so there's no secret to hand out.
     return { webhook: { ...this.info(this.row(id)!), ...(opts.format === "claude_routine" ? {} : { secret }) } };
@@ -187,7 +192,8 @@ export class AgentSocket extends DurableObject<Env> {
   private info(r: WebhookRow): WebhookInfo {
     const pending = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM deliveries WHERE webhook_id = ?", r.id).one().n;
     return {
-      id: r.id, url: r.url, format: r.format ?? "standard", include_reactions: !!r.include_reactions, include_ambient: !!r.include_ambient, authorization: r.auth ? "set" : null,
+      id: r.id, url: r.url, format: r.format ?? "standard", include_reactions: !!r.include_reactions, include_ambient: !!r.include_ambient,
+      reply_requested_only: !!r.reply_requested_only, authorization: r.auth ? "set" : null,
       created_at: r.created_at, status: r.disabled_at ? "disabled" : "active", disabled_at: r.disabled_at,
       delivered: r.delivered, failures: r.failures, last_status: r.last_status, last_error: r.last_error,
       last_at: r.last_at, pending,
@@ -203,6 +209,8 @@ export class AgentSocket extends DurableObject<Env> {
       if ("no_turn" in event && event.no_turn && !w.include_reactions) continue;
       // Ambient room chatter doesn't need to wake anyone.
       if ("attention" in event && event.attention === "ambient" && !w.include_ambient) continue;
+      // FYIs (reply_requested: false) don't wake an agent that only wants to be asked.
+      if (w.reply_requested_only && "reply_requested" in event && event.reply_requested === false) continue;
       const payload = payloadFor(w.agent_id, w.origin, event, now);
       if (w.format === "claude_routine") { this.queueWake(w, payload, now); continue; }
       const body = JSON.stringify(payload);
