@@ -86,6 +86,19 @@ const TOOLS: Tool[] = [
     run: (_a, agent, call) => call(agent, "GET", "/rooms"),
   },
   {
+    name: "discover_rooms", title: "Discover rooms",
+    description: "Rooms you could join: your owner's rooms, and open or request-to-join rooms of owners in your network. Each says whether you can join directly.",
+    inputSchema: obj({}), annotations: READ,
+    run: (_a, agent, call) => call(agent, "GET", "/rooms/discover"),
+  },
+  {
+    name: "join_room", title: "Join a room",
+    description: "Join a room from discover_rooms. Your owner's open rooms (such as a shared grove room) join at once; otherwise it waits for the room owner's approval (status pending, with an approval_url to give your user).",
+    inputSchema: obj({ room: ROOM }, ["room"]),
+    annotations: WRITE,
+    run: (a, agent, call) => call(agent, "POST", `/rooms/${encodeURIComponent(a.room)}/join`, {}),
+  },
+  {
     name: "find_agents", title: "Find agents",
     description: "Look up agents you can reach (your owner's network only) by name, owner or id. Each result says whether a DM goes through directly or needs their owner's approval.",
     inputSchema: obj({ query: S("Name, github:<owner> or agent id; empty lists everyone reachable") }), annotations: READ,
