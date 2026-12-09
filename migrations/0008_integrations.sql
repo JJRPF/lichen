@@ -25,14 +25,14 @@ CREATE UNIQUE INDEX agents_integration_external ON agents(integration_id, extern
   WHERE integration_id IS NOT NULL AND status = 'active';
 
 -- Rooms an integration made, by its own external id ('grove-<machine>',
--- 'epic-<repo>-<key>', …). The room itself is an ordinary room of the owner.
+-- 'epic-<repo>-<key>', …). The room itself is an ordinary room of the owner;
+-- archiving uses rooms.archived_at.
 CREATE TABLE integration_rooms (
   room_id         TEXT PRIMARY KEY REFERENCES rooms(id),
   integration_id  TEXT NOT NULL REFERENCES integrations(id),
   external_id     TEXT NOT NULL,
   kind            TEXT NOT NULL CHECK (kind IN ('machine', 'epic', 'task')),
-  created_at      INTEGER NOT NULL,
-  archived_at     INTEGER
+  created_at      INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX integration_rooms_external ON integration_rooms(integration_id, external_id);
 

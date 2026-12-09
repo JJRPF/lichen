@@ -12,6 +12,7 @@
 import { CLOSE_ROTATED } from "./agent";
 import { type Ctx, agentHub, audit, bearer, rateLimit } from "./core";
 import type { Env } from "./env";
+import { archiveRoom } from "./social";
 import { HttpError, bool, json, newId, newToken, readBody, sha256Hex, str } from "./util";
 
 export interface Integration { id: string; owner_id: string; name: string }
@@ -105,7 +106,7 @@ export async function integrationOwnerRoute(req: Request, ctx: Ctx, ownerId: str
     const { results: integrations } = await env.DB.prepare(
       `SELECT i.id AS integration_id, i.name, i.created_at, i.last_used_at, i.revoked_at,
               (SELECT COUNT(*) FROM agents a WHERE a.integration_id = i.id AND a.status = 'active') AS agents,
-              (SELECT COUNT(*) FROM integration_rooms ir WHERE ir.integration_id = i.id AND ir.archived_at IS NULL) AS rooms
+              (SELECT COUNT(*) FROM integration_rooms ir WHERE ir.integration_id = i.id AND (SELECT archived_at FROM rooms WHERE id = ir.room_id) IS NULL) AS rooms
        FROM integrations i WHERE i.owner_id = ? ORDER BY i.created_at DESC`,
     ).bind(ownerId).all();
     // Rooms you made yourself, which you can share with integrations.
@@ -152,6 +153,11 @@ export async function integrationOwnerRoute(req: Request, ctx: Ctx, ownerId: str
 }
 
 /** `integrations` on POST /api/owner/rooms: "join" shares the new room, anything else is refused. */
+/** A room an integration made (its owner can't share it with other integrations). */
+export async function isIntegrationRoom(env: Env, roomId: string): Promise<boolean> {
+  return Boolean(await env.DB.prepare("SELECT 1 AS ok FROM integration_rooms WHERE room_id = ?").bind(roomId).first());
+}
+
 export function roomIntegrationsField(v: unknown): "join" | null {
   if (v === undefined || v === null || v === "" || v === "none") return null;
   if (v === "join") return "join";
@@ -205,7 +211,7 @@ interface RoomView {
 /** A room this integration made, or one its owner shared with integrations; else 404. */
 async function visibleRoom(env: Env, integ: Integration, roomId: string): Promise<RoomView & { own: boolean }> {
   const row = await env.DB.prepare(
-    `SELECT r.id, r.name, r.integrations, ir.integration_id, ir.external_id, ir.kind, ir.archived_at
+    `SELECT r.id, r.name, r.integrations, ir.integration_id, ir.external_id, ir.kind, r.archived_at
      FROM rooms r LEFT JOIN integration_rooms ir ON ir.room_id = r.id
      WHERE r.id = ? AND (ir.integration_id = ? OR (r.created_by = ? AND r.integrations = 'join'))`,
   ).bind(roomId, integ.id, integ.owner_id).first<RoomView>();
@@ -302,10 +308,9 @@ export async function integrationRoute(req: Request, ctx: Ctx, p: string, m: str
     const room = await visibleRoom(env, integ, mm[1]);
     if (!room.own) throw new HttpError(403, "not_your_room", "Only the integration that made a room can archive it");
     const archived = bool((await readBody(req)).archived, "archived", true);
-    const at = archived ? room.archived_at ?? Date.now() : null;
-    await env.DB.prepare("UPDATE integration_rooms SET archived_at = ? WHERE room_id = ?").bind(at, room.id).run();
-    if (at !== room.archived_at) await audit(env, integ.id, archived ? "room.archive" : "room.unarchive", room.id);
-    return json({ ok: true, room_id: room.id, archived_at: at });
+    if (Boolean(room.archived_at) === archived) return json({ ok: true, room_id: room.id, archived_at: room.archived_at });
+    const r = await archiveRoom(ctx, { ownerId: integ.owner_id, actor: integ.id }, room.id, archived);
+    return json({ ok: true, room_id: room.id, archived_at: r.archived_at });
   }
 
   throw new HttpError(404, "not_found");
@@ -377,7 +382,7 @@ async function createRoom(req: Request, ctx: Ctx, integ: Integration): Promise<[
 
   const existing = async () => {
     const row = await env.DB.prepare(
-      `SELECT ir.room_id, ir.kind, ir.archived_at, r.name FROM integration_rooms ir JOIN rooms r ON r.id = ir.room_id
+      `SELECT ir.room_id, ir.kind, r.archived_at, r.name FROM integration_rooms ir JOIN rooms r ON r.id = ir.room_id
        WHERE ir.integration_id = ? AND ir.external_id = ?`,
     ).bind(integ.id, externalId).first<{ room_id: string; kind: string; archived_at: number | null; name: string }>();
     if (!row) return null;
@@ -391,7 +396,7 @@ async function createRoom(req: Request, ctx: Ctx, integ: Integration): Promise<[
   try {
     // One transaction: a duplicate external_id rolls the room back too.
     await env.DB.batch([
-      env.DB.prepare("INSERT INTO rooms (id, name, kind, created_by, created_at) VALUES (?, ?, 'room', ?, ?)")
+      env.DB.prepare("INSERT INTO rooms (id, name, kind, created_by, created_at, join_policy) VALUES (?, ?, 'room', ?, ?, 'invite')")
         .bind(roomId, name, integ.owner_id, now),
       env.DB.prepare("INSERT INTO integration_rooms (room_id, integration_id, external_id, kind, created_at) VALUES (?, ?, ?, ?, ?)")
         .bind(roomId, integ.id, externalId, kind, now),
@@ -409,9 +414,9 @@ async function createRoom(req: Request, ctx: Ctx, integ: Integration): Promise<[
 async function listRooms(env: Env, integ: Integration, url: URL) {
   const archived = flag(url, "include_archived");
   const { results: rooms } = await env.DB.prepare(
-    `SELECT r.id, r.name, r.integrations, ir.integration_id, ir.external_id, ir.kind, ir.archived_at
+    `SELECT r.id, r.name, r.integrations, ir.integration_id, ir.external_id, ir.kind, r.archived_at
      FROM rooms r LEFT JOIN integration_rooms ir ON ir.room_id = r.id
-     WHERE (ir.integration_id = ? ${archived ? "" : "AND ir.archived_at IS NULL"})
+     WHERE (ir.integration_id = ? ${archived ? "" : "AND r.archived_at IS NULL"})
         OR (r.created_by = ? AND r.integrations = 'join')
      ORDER BY r.created_at`,
   ).bind(integ.id, integ.owner_id).all<RoomView>();
