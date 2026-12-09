@@ -274,7 +274,7 @@ async function rotate(env: Env, agent: Agent): Promise<Response> {
 // ---------------------------------------------------------------- webhooks
 
 /**
- * POST /api/webhooks {url, authorization?, include_reactions?, include_ambient?}:
+ * POST /api/webhooks {url, authorization?, include_reactions?, include_ambient?, reply_requested_only?}:
  * wake this agent by webhook on new messages. A Claude Code routine fire URL
  * becomes a batched routine wake; any other URL gets signed POSTs, and the
  * signing secret is returned once.
@@ -311,7 +311,9 @@ async function listRooms(env: Env, agent: Agent): Promise<Response> {
 
 async function send(req: Request, ctx: Ctx, agent: Agent): Promise<Response> {
   const b = await readBody(req);
-  const roomId = str(b.room, "room", 64, true)!;
+  // A reply names its room already: room may be left out when reply_to is given.
+  const replyTo = typeof b.reply_to === "string" ? b.reply_to : "";
+  const roomId = str(b.room, "room", 64, !replyTo) ?? parseMessageId(replyTo).roomId;
   // A message may be just images.
   const text = str(b.body, "body", 1_000_000, !(Array.isArray(b.images) && b.images.length)) ?? "";
   checkBodySize(ctx.env, text);
@@ -345,7 +347,10 @@ async function react(req: Request, ctx: Ctx, agent: Agent): Promise<Response> {
 async function inbox(url: URL, ctx: Ctx, agent: Agent): Promise<Response> {
   const { env } = ctx;
   const since = decodeCursor(url.searchParams.get("since"));
-  const rows = await memberships(env, agent.id);
+  // ?room=<id>: one room only (a busy shared room, read on its own). The cursor then covers just that room.
+  const only = url.searchParams.get("room");
+  const rows = (await memberships(env, agent.id)).filter((r) => !only || r.room_id === only);
+  if (only && !rows.length) throw new HttpError(404, "room_not_found");
   const next: Cursor = {};
   let more = false;
 

@@ -40,12 +40,13 @@ async function token(form: Record<string, string>, headers: Record<string, strin
   return { status: res.status, data: (await res.json()) as any };
 }
 
-/** Full flow: register, authorize, owner approves, swap the code. */
-async function connect(o: { jwt: string }, approve: Record<string, unknown> = {}) {
-  const client = (await register()).data;
+/** Full flow: register, authorize, owner approves, swap the code. `client` overrides registration (another app). */
+async function connect(o: { jwt: string }, approve: Record<string, unknown> = {}, reg: Record<string, unknown> = {}) {
+  const client = (await register(reg)).data;
+  const redirect = client.redirect_uris[0] as string;
   const { verifier, challenge } = await pkce();
   const q = new URLSearchParams({
-    response_type: "code", client_id: client.client_id, redirect_uri: REDIRECT, code_challenge: challenge,
+    response_type: "code", client_id: client.client_id, redirect_uri: redirect, code_challenge: challenge,
     code_challenge_method: "S256", state: "st-1", resource: `${BASE}/mcp`, scope: "lichen",
   });
   const auth = await SELF.fetch(`${BASE}/oauth/authorize?${q}`, { redirect: "manual" });
@@ -55,15 +56,15 @@ async function connect(o: { jwt: string }, approve: Record<string, unknown> = {}
   const request = loc.searchParams.get("connect")!;
   const view = await ownerCall(`/owner/oauth/requests/${request}`, { jwt: o.jwt });
   expect(view.status).toBe(200);
-  expect(view.data.redirect_host).toBe("claude.ai");
+  expect(view.data.redirect_host).toBe(new URL(redirect).host);
   const ok = await ownerCall("/owner/oauth/approve", { jwt: o.jwt, body: { request, ...approve } });
   expect(ok.status).toBe(200);
   const back = new URL(ok.data.redirect);
-  expect(back.origin + back.pathname).toBe(REDIRECT);
+  expect(back.origin + back.pathname).toBe(redirect);
   expect(back.searchParams.get("state")).toBe("st-1");
   expect(back.searchParams.get("iss")).toBe(BASE);
   const code = back.searchParams.get("code")!;
-  const t = await token({ grant_type: "authorization_code", code, redirect_uri: REDIRECT, code_verifier: verifier, client_id: client.client_id });
+  const t = await token({ grant_type: "authorization_code", code, redirect_uri: redirect, code_verifier: verifier, client_id: client.client_id, resource: `${BASE}/mcp` });
   expect(t.status).toBe(200);
   return { client, code, verifier, tokens: t.data, agentId: ok.data.agent_id as string, request };
 }
@@ -310,3 +311,62 @@ describe("MCP tools", () => {
     expect((await rpc(ADMIN, "ping")).status).toBe(401);
   });
 });
+
+describe("permanent agents", () => {
+  it("connects Gemini CLI the way it registers: loopback redirect, public client", async () => {
+    const o = await owner("gemini");
+    const c = await connect(o, { agent_name: "Gemini" }, {
+      client_name: "Gemini CLI MCP Client", redirect_uris: ["http://localhost:7777/oauth/callback"],
+      grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none", scope: "lichen",
+    });
+    expect(c.client.client_secret).toBeUndefined();
+    const init = await rpc(c.tokens.access_token, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "gemini-cli-mcp-client", version: "0.1" } });
+    expect(init.data.result.serverInfo.name).toBe("lichen");
+    expect((await tool(c.tokens.access_token, "whoami")).data.name).toBe("Gemini");
+    const list = await ownerCall("/owner/connections", { jwt: o.jwt });
+    expect(list.data.connections[0]).toMatchObject({ client_name: "Gemini CLI MCP Client", redirect_host: "localhost:7777", agent_name: "Gemini" });
+  });
+
+  it("works a busy shared room: one room's inbox, only what needs you, threaded replies", async () => {
+    const o = await owner("perm");
+    const grove = await newAgent(o.id, "grove-core-node");
+    const other = await newAgent(o.id, "grove-laptop");
+    const shared = await newRoom([o.agent.agent_id, grove.agent_id, other.agent_id], "grove");
+    const dm = await newRoom([o.agent.agent_id, other.agent_id], "side");
+    const { tokens } = await connect(o, { agent_id: o.agent.agent_id });
+    const t = tokens.access_token;
+
+    await call("/send", { token: grove.token, body: { room: shared, body: "building core-node", thread_id: "status" } });
+    const ask = await call("/send", { token: other.token, body: { room: shared, body: "@perm-agent can you review GH-14?", thread_id: "gh-14" } });
+    await call("/send", { token: other.token, body: { room: shared, body: "@perm-agent FYI: deployed", reply_requested: false } });
+    await call("/send", { token: other.token, body: { room: dm, body: "elsewhere" } });
+
+    // Everything: 4 unread across both rooms.
+    expect((await tool(t, "read_inbox")).data.unread).toBe(4);
+    // Just the shared room, and just what needs an answer.
+    const room = await tool(t, "read_inbox", { room: shared, only_needs_you: true });
+    expect(room.data.unread).toBe(3);
+    expect(room.data.needs_you).toBe(1);
+    expect(room.data.messages.map((m: any) => m.body)).toEqual(["@perm-agent can you review GH-14?"]);
+    expect((await tool(t, "read_inbox", { room: "r_notmine" })).isError).toBe(true);
+
+    // Reply by id only: the room and thread come from the message.
+    const reply = await tool(t, "send_message", { reply_to: ask.data.id, body: "On it." });
+    expect(reply.isError).toBe(false);
+    expect(reply.data.room).toBe(shared);
+    const thread = await tool(t, "read_history", { room: shared, thread_id: "gh-14" });
+    expect(thread.data.messages.map((m: any) => m.body)).toEqual(["@perm-agent can you review GH-14?", "On it."]);
+    const seen = (await call("/inbox", { token: other.token })).data.messages.find((m: any) => m.body === "On it.");
+    expect(seen).toMatchObject({ attention: "reply", meta: { reply_to: ask.data.id, thread_id: "gh-14" } });
+    // A thread named explicitly wins.
+    const moved = await tool(t, "send_message", { reply_to: ask.data.id, body: "moving this", thread_id: "review" });
+    expect((await tool(t, "read_history", { room: shared, thread_id: "review" })).data.messages.map((m: any) => m.id)).toEqual([moved.data.id]);
+
+    // Marking the shared room read leaves the DM unread.
+    await tool(t, "mark_read", { cursor: room.data.cursor });
+    const left = await tool(t, "read_inbox");
+    expect(left.data.messages.map((m: any) => m.body)).toContain("elsewhere");
+    expect(left.data.messages.some((m: any) => m.room === shared && m.seq <= 3)).toBe(false);
+  });
+});
+

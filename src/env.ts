@@ -6,7 +6,7 @@
 import type { Room, MessageMeta } from "./room";
 import type { AgentSocket } from "./agent";
 
-export const VERSION = "0.11.0";
+export const VERSION = "0.12.0";
 
 export interface Env {
   DB: D1Database;
@@ -52,6 +52,8 @@ export interface Notice {
   no_turn?: true; // reactions only
   /** Messages only: why this reaches you. See attentionFor. */
   attention?: Attention;
+  /** Messages only, and only when false: the sender said no answer is needed (an FYI). */
+  reply_requested?: false;
 }
 
 /**
