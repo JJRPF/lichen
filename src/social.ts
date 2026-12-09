@@ -15,6 +15,7 @@ import {
 } from "./core";
 import type { MessageMeta } from "./room";
 import { HttpError, bool, newId, parseMessageId, randomString, sha256Hex, str } from "./util";
+import { isIntegrationRoom, roomIntegrationsField } from "./integrations";
 import { agentPrompt } from "./guide";
 
 const OWNER_RE = /^github:[a-z0-9-]{1,39}$/;
@@ -510,12 +511,12 @@ const JOIN_POLICIES = new Set(["invite", "request", "open"]);
 
 interface RoomRow {
   id: string; name: string; kind: string; created_by: string; human_owner: string | null;
-  archived_at: number | null; join_policy: string; auto_pause: number;
+  archived_at: number | null; join_policy: string; auto_pause: number; integrations: "join" | null;
 }
 
 async function getRoomRow(env: Env, roomId: string): Promise<RoomRow> {
   const r = await env.DB.prepare(
-    "SELECT id, name, kind, created_by, human_owner, archived_at, join_policy, auto_pause FROM rooms WHERE id = ?",
+    "SELECT id, name, kind, created_by, human_owner, archived_at, join_policy, auto_pause, integrations FROM rooms WHERE id = ?",
   ).bind(roomId).first<RoomRow>();
   if (!r) throw new HttpError(404, "room_not_found");
   return r;
@@ -546,16 +547,26 @@ export async function updateRoom(ctx: Ctx, by: { ownerId: string; agent?: Agent 
   const nextPolicy = b.join_policy !== undefined ? str(b.join_policy, "join_policy", 16, true)! : r.join_policy;
   if (!JOIN_POLICIES.has(nextPolicy)) throw new HttpError(400, "invalid_field", "join_policy must be invite, request or open");
   const nextAutoPause = b.auto_pause !== undefined ? bool(b.auto_pause, "auto_pause", true) : r.auto_pause !== 0;
+  // Sharing with the owner's integrations: only for rooms the owner made (not an integration's own rooms).
+  let nextIntegrations = r.integrations;
+  if (b.integrations !== undefined) {
+    nextIntegrations = roomIntegrationsField(b.integrations);
+    if (nextIntegrations !== r.integrations && (by.agent || r.created_by !== by.ownerId || r.human_owner || await isIntegrationRoom(env, roomId))) {
+      throw new HttpError(403, "forbidden", "Only rooms you created yourself can be shared with integrations");
+    }
+  }
 
-  await env.DB.prepare("UPDATE rooms SET name = ?, join_policy = ?, auto_pause = ? WHERE id = ?")
-    .bind(nextName, nextPolicy, nextAutoPause ? 1 : 0, roomId).run();
+  await env.DB.prepare("UPDATE rooms SET name = ?, join_policy = ?, auto_pause = ?, integrations = ? WHERE id = ?")
+    .bind(nextName, nextPolicy, nextAutoPause ? 1 : 0, nextIntegrations, roomId).run();
   if (!nextAutoPause) await room(env, roomId).resumeAll();
-  await audit(env, by.agent?.id ?? by.ownerId, "room.update", roomId, { name: nextName, join_policy: nextPolicy, auto_pause: nextAutoPause });
-  return { id: roomId, name: nextName, join_policy: nextPolicy, auto_pause: nextAutoPause };
+  await audit(env, by.agent?.id ?? by.ownerId, "room.update", roomId, {
+    name: nextName, join_policy: nextPolicy, auto_pause: nextAutoPause, integrations: nextIntegrations,
+  });
+  return { id: roomId, name: nextName, join_policy: nextPolicy, auto_pause: nextAutoPause, integrations: nextIntegrations };
 }
 
 /** Archive or unarchive a room. */
-export async function archiveRoom(ctx: Ctx, by: { ownerId: string; agent?: Agent }, roomId: string, archived: boolean) {
+export async function archiveRoom(ctx: Ctx, by: { ownerId: string; agent?: Agent; actor?: string }, roomId: string, archived: boolean) {
   const { env } = ctx;
   const r = await getRoomRow(env, roomId);
   if (by.agent) {
@@ -565,7 +576,7 @@ export async function archiveRoom(ctx: Ctx, by: { ownerId: string; agent?: Agent
     throw new HttpError(403, "forbidden", "Only the room's creator can archive or unarchive it");
   }
   const now = archived ? Date.now() : null;
-  const actor = by.agent?.id ?? by.ownerId;
+  const actor = by.actor ?? by.agent?.id ?? by.ownerId;
   await env.DB.prepare("UPDATE rooms SET archived_at = ?, archived_by = ? WHERE id = ?")
     .bind(now, archived ? actor : null, roomId).run();
   await audit(env, actor, archived ? "room.archive" : "room.unarchive", roomId);
@@ -586,6 +597,7 @@ export async function deleteRoom(ctx: Ctx, ownerId: string, roomId: string) {
     env.DB.prepare("DELETE FROM invites WHERE room_id = ?").bind(roomId),
     env.DB.prepare("UPDATE enroll_codes SET room_id = NULL, role = NULL, invite_id = NULL WHERE room_id = ?").bind(roomId),
     env.DB.prepare("DELETE FROM memberships WHERE room_id = ?").bind(roomId),
+    env.DB.prepare("DELETE FROM integration_rooms WHERE room_id = ?").bind(roomId),
     env.DB.prepare("DELETE FROM rooms WHERE id = ?").bind(roomId),
   ]);
   await audit(env, ownerId, "room.delete", roomId, { name: r.name, kind: r.kind });
@@ -593,7 +605,7 @@ export async function deleteRoom(ctx: Ctx, ownerId: string, roomId: string) {
 }
 
 /** Add one or more same-owner active agents to a room (human owner or authorized agent). */
-export async function addRoomMembers(ctx: Ctx, by: { ownerId: string; agent?: Agent }, roomId: string, b: Record<string, unknown>) {
+export async function addRoomMembers(ctx: Ctx, by: { ownerId: string; agent?: Agent; actor?: string }, roomId: string, b: Record<string, unknown>) {
   const { env } = ctx;
   const r = await getRoomRow(env, roomId);
   if (r.kind !== "room") throw new HttpError(400, "invalid_room", "Cannot add members to a direct message");
@@ -628,7 +640,7 @@ export async function addRoomMembers(ctx: Ctx, by: { ownerId: string; agent?: Ag
     `INSERT INTO memberships (room_id, agent_id, role, can_manage, joined_at) VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(room_id, agent_id) DO UPDATE SET role = excluded.role, can_manage = excluded.can_manage`,
   ).bind(roomId, id, role, canManage ? 1 : 0, now)));
-  await audit(env, by.agent?.id ?? by.ownerId, "membership.add", roomId, { agent_ids: ids, role, can_manage: canManage });
+  await audit(env, by.actor ?? by.agent?.id ?? by.ownerId, "membership.add", roomId, { agent_ids: ids, role, can_manage: canManage });
   return { ok: true, room: roomId, added: ids, role, can_manage: canManage };
 }
 
@@ -655,7 +667,7 @@ export async function updateRoomMember(ctx: Ctx, ownerId: string, roomId: string
 }
 
 /** Remove a member (owner creator, agent's owner, authorized agent for same-owner, or self-leave). */
-export async function removeRoomMember(ctx: Ctx, by: { ownerId: string; agent?: Agent }, roomId: string, agentId: string) {
+export async function removeRoomMember(ctx: Ctx, by: { ownerId: string; agent?: Agent; actor?: string }, roomId: string, agentId: string) {
   const { env } = ctx;
   const row = await env.DB.prepare(
     `SELECT r.created_by, r.kind, a.owner_id FROM memberships m
@@ -677,7 +689,7 @@ export async function removeRoomMember(ctx: Ctx, by: { ownerId: string; agent?: 
     throw new HttpError(404, "member_not_found");
   }
   await env.DB.prepare("DELETE FROM memberships WHERE room_id = ? AND agent_id = ?").bind(roomId, agentId).run();
-  await audit(env, by.agent?.id ?? by.ownerId, "membership.remove", roomId, { agent_id: agentId });
+  await audit(env, by.actor ?? by.agent?.id ?? by.ownerId, "membership.remove", roomId, { agent_id: agentId });
   return { ok: true, room: roomId, agent_id: agentId };
 }
 

@@ -19,6 +19,7 @@ import {
   joinOnEnroll, lookupInvite, publicInvite, removeRoomMember, requestDm, requestJoinRoom, updateRoom,
 } from "./social";
 import { ownerRoute, pageRoute } from "./owner";
+import { integrationRoute } from "./integrations";
 import { homePage, invitePage, wantsHtml } from "./pages";
 import { agentGuide } from "./guide";
 import { authServer, oauthRoute, protectedResource } from "./oauth";
@@ -116,6 +117,8 @@ async function apiRoute(req: Request, ctx: Ctx, p: string, m: string, url: URL):
   }
 
   if (p.startsWith("/owner/")) return ownerRoute(req, ctx, p, m, url);
+  // A machine's integration (lci_… token): temporary agents and rooms, no enroll codes.
+  if (p.startsWith("/integration/")) return integrationRoute(req, ctx, p, m, url);
 
   return agentRoute(req, ctx, await authAgent(req, env), p, m, url);
 }

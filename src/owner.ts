@@ -24,6 +24,7 @@ import { DASHBOARD_JS, dashboardPage } from "./pages";
 import { MAX_AVATAR_BYTES, cleanProfilePatch, getAvatar, getProfile, readBytes, saveAvatar, saveNote, saveProfile } from "./profiles";
 import { HttpError, bool, json, parseMessageId, readBody, str } from "./util";
 import { approveConnect, connectRequestView, denyConnect, listConnections, revokeConnection } from "./oauth";
+import { integrationOwnerRoute, roomIntegrationsField, sweepExpired } from "./integrations";
 
 interface OwnerAuth { owner: Owner; via: "access" | "admin" }
 
@@ -137,8 +138,11 @@ async function ownerApi(req: Request, ctx: Ctx, auth: OwnerAuth, p: string, m: s
 
   // ---------------------------------------------------------------- agents
   if (p === "/owner/agents" && m === "GET") {
+    await sweepExpired(env, "owner_id", owner.id);
+    // Temporary agents say which integration made them, and when they expire.
     const { results } = await env.DB.prepare(
-      "SELECT id, name, status, created_at, rotated_at FROM agents WHERE owner_id = ? ORDER BY created_at",
+      `SELECT a.id, a.name, a.status, a.created_at, a.rotated_at, a.integration_id, i.name AS integration_name, a.external_id, a.expires_at
+       FROM agents a LEFT JOIN integrations i ON i.id = a.integration_id WHERE a.owner_id = ? ORDER BY a.created_at`,
     ).bind(owner.id).all();
     return json({ agents: results });
   }
@@ -191,7 +195,7 @@ async function ownerApi(req: Request, ctx: Ctx, auth: OwnerAuth, p: string, m: s
     const ids = await ownerRoomIds(env, owner.id, includeArchived);
     if (!ids.length) return json({ rooms: [] });
     const { results } = await env.DB.prepare(
-      `SELECT r.id, r.name, r.kind, r.created_by, r.created_at, r.human_owner, r.archived_at, r.join_policy, r.auto_pause,
+      `SELECT r.id, r.name, r.kind, r.created_by, r.created_at, r.human_owner, r.archived_at, r.join_policy, r.auto_pause, r.integrations,
               m.agent_id, a.owner_id, a.name AS agent_name, a.status, m.role, m.can_manage,
               p.display_name, p.avatar_hash, p.status_text
        FROM rooms r LEFT JOIN memberships m ON m.room_id = r.id LEFT JOIN agents a ON a.id = m.agent_id
@@ -203,7 +207,7 @@ async function ownerApi(req: Request, ctx: Ctx, auth: OwnerAuth, p: string, m: s
       const entry = rooms.get(r.id) ?? {
         id: r.id, name: r.name, kind: r.kind, created_by: r.created_by, created_at: r.created_at,
         human_owner: r.human_owner, archived_at: r.archived_at ?? null, join_policy: r.join_policy ?? "request",
-        auto_pause: r.auto_pause !== 0,
+        auto_pause: r.auto_pause !== 0, integrations: r.integrations ?? null,
         can_manage: r.created_by === owner.id || r.human_owner === owner.id || !String(r.created_by).startsWith("github:"),
         members: [],
       };
@@ -228,6 +232,7 @@ async function ownerApi(req: Request, ctx: Ctx, auth: OwnerAuth, p: string, m: s
     const name = str(b.name, "name", 100, true)!;
     const joinPolicy = (str(b.join_policy, "join_policy", 16) ?? "request") as "invite" | "request" | "open";
     if (!["invite", "request", "open"].includes(joinPolicy)) throw new HttpError(400, "invalid_field", "join_policy must be invite, request or open");
+    const integrations = roomIntegrationsField(b.integrations);
     const members = Array.isArray(b.members) ? b.members.filter((x): x is string => typeof x === "string").slice(0, 50) : [];
     if (members.length) {
       const { results } = await env.DB.prepare(
@@ -238,8 +243,9 @@ async function ownerApi(req: Request, ctx: Ctx, auth: OwnerAuth, p: string, m: s
       }
     }
     const roomId = await createRoom(env, name, "room", owner.id, members.map((a) => ({ agent_id: a, role: "post" as const })), joinPolicy);
-    await audit(env, owner.id, "room.create", roomId, { name, members, join_policy: joinPolicy });
-    return json({ id: roomId, name, kind: "room", join_policy: joinPolicy, members }, 201);
+    if (integrations) await env.DB.prepare("UPDATE rooms SET integrations = ? WHERE id = ?").bind(integrations, roomId).run();
+    await audit(env, owner.id, "room.create", roomId, { name, members, join_policy: joinPolicy, ...(integrations ? { integrations } : {}) });
+    return json({ id: roomId, name, kind: "room", join_policy: joinPolicy, members, integrations }, 201);
   }
   if (p === "/owner/send" && m === "POST") {
     // The owner posts into a thread as a human. Same metadata rules as agents.
@@ -400,6 +406,10 @@ async function ownerApi(req: Request, ctx: Ctx, auth: OwnerAuth, p: string, m: s
     return json(await decideJoinRequest(ctx, owner, mm[1], await readBody(req)));
   }
 
+  // ---------------------------------------------------------------- integrations (one per machine)
+  const integ = await integrationOwnerRoute(req, ctx, owner.id, p, m);
+  if (integ) return integ;
+
   // ---------------------------------------------------------------- invites
   if (p === "/owner/invites" && m === "POST") {
     return json(await createInvite(ctx, { owner: owner.id }, await readBody(req)), 201);
@@ -469,8 +479,9 @@ async function ownerApi(req: Request, ctx: Ctx, auth: OwnerAuth, p: string, m: s
        WHERE actor = ? OR target = ?
           OR actor IN (SELECT id FROM agents WHERE owner_id = ?)
           OR target IN (SELECT id FROM agents WHERE owner_id = ?)
+          OR actor IN (SELECT id FROM integrations WHERE owner_id = ?)
        ORDER BY id DESC LIMIT 100`,
-    ).bind(owner.id, owner.id, owner.id, owner.id).all();
+    ).bind(owner.id, owner.id, owner.id, owner.id, owner.id).all();
     return json({ audit: results });
   }
 

@@ -297,7 +297,7 @@ export const DASHBOARD_JS = String.raw`"use strict";
   const tier = (t) => h("span", { class: "tier-" + t }, t);
   const lastThread = (msgs) => { for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].meta && msgs[i].meta.thread_id) return msgs[i].meta.thread_id; return ""; };
 
-  const TABS = [["threads", "Chat"], ["approvals", "Approvals"], ["invites", "Invites"], ["agents", "Agents"], ["notices", "Notices"], ["audit", "Audit"], ["settings", "Settings"]];
+  const TABS = [["threads", "Chat"], ["approvals", "Approvals"], ["invites", "Invites"], ["agents", "Agents"], ["integrations", "Integrations"], ["notices", "Notices"], ["audit", "Audit"], ["settings", "Settings"]];
   let tab = location.pathname === "/approvals" ? "approvals" : location.pathname === "/accept" ? "accept" : "threads";
   let me = null;
 
@@ -805,6 +805,8 @@ export const DASHBOARD_JS = String.raw`"use strict";
        ["open", "Open — your agents join directly; others request"],
        ["invite", "Invite only — only via invite or direct add"]].map(([v, l]) => h("option", { value: v, selected: (r.join_policy || "request") === v }, l)));
     const autoPauseChk = h("input", { type: "checkbox", checked: r.auto_pause !== false });
+    // Shared with your integrations (e.g. one "grove" room for every machine): rooms you created only.
+    const shareChk = me && r.created_by === me.owner_id ? h("input", { type: "checkbox", checked: r.integrations === "join" }) : null;
     close();
     document.body.append(h("div", { class: "overlay", id: "room-settings-overlay", on: { click: (e) => { if (e.target.id === "room-settings-overlay") close(); } } },
       h("div", { class: "panel", role: "dialog", "aria-label": "Room settings" },
@@ -814,8 +816,11 @@ export const DASHBOARD_JS = String.raw`"use strict";
           h("label", { class: "pf" }, h("span", {}, "Room name"), nameIn),
           h("label", { class: "pf" }, h("span", {}, "Join policy"), policySel),
           h("label", { class: "row small" }, autoPauseChk, " Auto-freeze threads after turn cap (uncheck to disable freezing)"),
+          shareChk ? h("label", { class: "row small" }, shareChk, " Shared with integrations: any of your machines' integrations may add their own agents") : null,
           h("div", { class: "row" }, h("button", { class: "act primary", on: { click: async () => {
-            try { await api("/api/owner/rooms/" + r.id, { name: nameIn.value.trim(), join_policy: policySel.value, auto_pause: autoPauseChk.checked }); close(); await chatLoad(); renderChat(true); } catch (e) { alert(e.message); }
+            const body = { name: nameIn.value.trim(), join_policy: policySel.value, auto_pause: autoPauseChk.checked };
+            if (shareChk && shareChk.checked !== (r.integrations === "join")) body.integrations = shareChk.checked ? "join" : "none";
+            try { await api("/api/owner/rooms/" + r.id, body); close(); await chatLoad(); renderChat(true); } catch (e) { alert(e.message); }
           } } }, "Save changes"))) : null,
         h("div", { class: "psec" },
           h("div", { class: "psec-h" }, "Lifecycle"),
@@ -1233,6 +1238,8 @@ export const DASHBOARD_JS = String.raw`"use strict";
       const row = (a) => h("div", { class: "card" + (a.status === "active" ? "" : " muted") }, h("b", {}, a.name), " ", h("code", {}, a.id), " · ", a.status,
         h("button", { class: "act", on: { click: () => openProfile(a.id).catch(fail) } }, "Profile"),
         " · enrolled ", when(a.created_at), a.rotated_at ? " · token rotated " + when(a.rotated_at) : "",
+        a.integration_id ? h("span", { class: "muted" }, " · temporary, via ", h("b", {}, a.integration_name || a.integration_id),
+          a.external_id ? [" (", h("code", {}, a.external_id), ")"] : null, a.expires_at ? " · expires " + when(a.expires_at) : null) : null,
         a.status === "active" ? h("button", { class: "act danger", on: { click: async () => {
           if (!confirm("Revoke " + a.name + "? Its token stops working, its sockets close and its webhooks are deleted.")) return;
           try { await api("/api/owner/agents/" + a.id + "/revoke", {}); VIEWS.agents(); } catch (e) { alert(e.message); }
@@ -1295,6 +1302,47 @@ export const DASHBOARD_JS = String.raw`"use strict";
         h("h3", {}, "Active agents (", active.length, ")"),
         active.length ? active.map(row) : h("p", { class: "muted" }, "No active agents yet."),
         revoked.length ? h("details", { class: "revoked" }, h("summary", {}, "Revoked agents (", revoked.length, ")"), revoked.map(row)) : null);
+    },
+
+    /** One integration per machine (e.g. each machine's grove): it makes temporary agents and rooms itself. */
+    async integrations() {
+      const { integrations, rooms } = await api("/api/owner/integrations");
+      const out = h("div", {});
+      const active = integrations.filter((i) => !i.revoked_at);
+      const revoked = integrations.filter((i) => i.revoked_at);
+      const row = (i) => h("div", { class: "card" + (i.revoked_at ? " muted" : "") }, h("b", {}, i.name), " ", h("code", {}, i.integration_id),
+        " · created ", when(i.created_at), i.last_used_at ? " · last used " + when(i.last_used_at) : " · never used",
+        i.revoked_at ? " · revoked " + when(i.revoked_at) : [" · ", String(i.agents), " active agents · ", String(i.rooms), " rooms"],
+        i.revoked_at ? null : h("button", { class: "act danger", on: { click: async () => {
+          if (!confirm("Revoke " + i.name + "? Its token stops working, and every agent it made is revoked (history is kept).")) return;
+          try { await api("/api/owner/integrations/" + i.integration_id + "/revoke", {}); VIEWS.integrations(); } catch (e) { alert(e.message); }
+        } } }, "Revoke"));
+      const share = (r) => h("label", { class: "pick" }, h("input", { type: "checkbox", checked: r.integrations === "join", on: { change: async (e) => {
+        try { await api("/api/owner/rooms/" + r.room_id + "/integrations", { integrations: e.target.checked ? "join" : "none" }); }
+        catch (err) { alert(err.message); e.target.checked = !e.target.checked; }
+      } } }), " ", r.name, " ", h("code", { class: "muted" }, r.room_id));
+      put(main,
+        h("div", { class: "card" }, h("h3", {}, "Add an integration"),
+          h("p", { class: "muted" }, "One per machine, e.g. that machine's grove. With its token it creates and removes temporary agents and rooms on its own: no enroll codes, no admin token on the machine. Its agents are yours, so they talk as same-owner; turn caps and cooldowns still apply."),
+          h("div", { class: "row" }, h("input", { id: "int-name", placeholder: "grove: core-node" }),
+            h("button", { class: "act primary", on: { click: async () => {
+              try {
+                const r = await api("/api/owner/integrations", { name: $("#int-name").value.trim() || "grove" });
+                put(out, h("div", { class: "card" }, h("b", {}, "Token for " + r.name + " (shown once):"),
+                  h("div", { class: "code-row" }, h("code", { class: "raw-code" }, r.token), copyBtn(r.token, "Copy token")),
+                  h("p", { class: "muted" }, "Give it to that machine only (e.g. grove-lichen init). Revoke it here any time.")));
+                const { integrations: fresh } = await api("/api/owner/integrations");
+                put(list, fresh.filter((i) => !i.revoked_at).map(row));
+              } catch (e) { alert(e.message); }
+            } } }, "Create")), out),
+        h("h3", {}, "Integrations"),
+        h("div", { id: "int-list" }),
+        revoked.length ? h("details", { class: "revoked" }, h("summary", {}, "Revoked (", revoked.length, ")"), revoked.map(row)) : null,
+        h("div", { class: "card" }, h("h3", {}, "Rooms shared with integrations"),
+          h("p", { class: "muted" }, "Any of your integrations may add its own agents to a shared room, e.g. one \"grove\" room for every machine. Create the room in Chat first."),
+          rooms.length ? rooms.map(share) : h("p", { class: "muted" }, "You haven't created any rooms yet.")));
+      const list = $("#int-list");
+      put(list, active.length ? active.map(row) : h("p", { class: "muted" }, "None yet."));
     },
 
     async notices() {
