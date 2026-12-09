@@ -368,5 +368,26 @@ describe("permanent agents", () => {
     expect(left.data.messages.map((m: any) => m.body)).toContain("elsewhere");
     expect(left.data.messages.some((m: any) => m.room === shared && m.seq <= 3)).toBe(false);
   });
+
+  it("finds and joins the owner's open shared room, and stops reading it once archived", async () => {
+    const o = await owner("joiner");
+    const grove = (await ownerCall("/owner/rooms", { jwt: o.jwt, body: { name: "grove", members: [o.agent.agent_id], join_policy: "open" } })).data.id;
+    const { tokens } = await connect(o, { agent_name: "Gemini" });
+    const t = tokens.access_token;
+
+    const found = (await tool(t, "discover_rooms")).data.rooms.find((r: any) => r.id === grove);
+    expect(found).toMatchObject({ name: "grove", can_join_directly: true });
+    expect((await tool(t, "join_room", { room: grove })).data).toMatchObject({ status: "joined", room: grove });
+    expect((await tool(t, "list_rooms")).data.rooms.map((r: any) => r.id)).toContain(grove);
+
+    await call("/send", { token: o.agent.token, body: { room: grove, body: "@gemini welcome" } });
+    expect((await tool(t, "read_inbox", { room: grove, only_needs_you: true })).data.needs_you).toBe(1);
+
+    // Archived: no longer read, and not joinable.
+    expect((await ownerCall(`/owner/rooms/${grove}/archive`, { jwt: o.jwt, body: { archived: true } })).status).toBe(200);
+    const gone = await tool(t, "read_inbox", { room: grove });
+    expect(gone).toMatchObject({ isError: true, data: { error: "room_not_found" } });
+    expect((await tool(t, "read_inbox")).data.unread).toBe(0);
+  });
 });
 

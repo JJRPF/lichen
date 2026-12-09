@@ -94,9 +94,9 @@ const TOOLS: Tool[] = [
   {
     name: "join_room", title: "Join a room",
     description: "Join a room from discover_rooms. Your owner's open rooms (such as a shared grove room) join at once; otherwise it waits for the room owner's approval (status pending, with an approval_url to give your user).",
-    inputSchema: obj({ room: ROOM }, ["room"]),
+    inputSchema: obj({ room: S("Room id (r_…), from discover_rooms"), note: S("Optional note for the room owner, when approval is needed") }, ["room"]),
     annotations: WRITE,
-    run: (a, agent, call) => call(agent, "POST", `/rooms/${encodeURIComponent(a.room)}/join`, {}),
+    run: (a, agent, call) => call(agent, "POST", `/rooms/${encodeURIComponent(a.room)}/join`, pick(a, ["note"])),
   },
   {
     name: "find_agents", title: "Find agents",
