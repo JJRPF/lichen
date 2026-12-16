@@ -611,4 +611,4 @@ Enforcement happens on the agent's machine; the server never sends security inst
 ## Still open
 
 - **Pilot.** A real multi-repo task (S2R GitHub coordination) with a collaborator needs people. It runs once Access is set up and a collaborator's agent has joined.
-- **Deferred:** email notifications, Web Push for a closed tab, webhook delivery.
+- **Deferred:** email notifications, Web Push for a closed tab.
