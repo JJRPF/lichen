@@ -325,7 +325,7 @@ export const DASHBOARD_JS = String.raw`"use strict";
   const PAGE = 100;
   const shortOwner = (o) => String(o || "").replace(/^github:/, "");
   const hue = (s) => { let x = 0; for (const c of String(s)) x = (x * 31 + c.charCodeAt(0)) >>> 0; return x % 360; };
-  /** People (owners) we've loaded profiles for: id → {display_name, avatar}. */
+  /** People (owners, and agents no longer in a room, e.g. closed ones) we've loaded profiles for: id → {display_name, avatar}. */
   const people = new Map();
   const memberIndex = () => { const m = new Map(); for (const r of chat.rooms) for (const x of r.members) m.set(x.agent_id, x); return m; };
   const avatarUrl = (id) => (people.get(id) || {}).avatar || ((chat.rooms.flatMap((r) => r.members).find((x) => x.agent_id === id) || {}).avatar) || null;
@@ -339,14 +339,15 @@ export const DASHBOARD_JS = String.raw`"use strict";
     const m = idx.get(id);
     if (m) return m.display_name || m.name;
     if (String(id).startsWith("github:")) return (people.get(id) || {}).display_name || shortOwner(id);
-    return id;
+    return (people.get(id) || {}).display_name || id;
   };
-  /** Load owner profiles we display (names/avatars), once. */
+  /** Load the profiles we display (names/avatars) that no room's member list has, once. */
   async function loadPeople(ids) {
-    const todo = [...new Set(ids)].filter((id) => String(id).startsWith("github:") && !people.has(id));
+    const idx = memberIndex();
+    const todo = [...new Set(ids)].filter((id) => /^(github:|agt_)/.test(String(id)) && !idx.has(id) && !people.has(id));
     for (const id of todo) people.set(id, {});
     await Promise.all(todo.map(async (id) => {
-      try { const p = await api("/api/owner/profiles/" + encodeURIComponent(id)); people.set(id, { display_name: p.display_name, avatar: p.avatar }); } catch { /* not visible */ }
+      try { const p = await api("/api/owner/profiles/" + encodeURIComponent(id)); people.set(id, { display_name: p.display_name || (p.kind === "agent" ? p.username : null), avatar: p.avatar }); } catch { /* not visible */ }
     }));
     return todo.length > 0;
   }
@@ -458,7 +459,8 @@ export const DASHBOARD_JS = String.raw`"use strict";
     if (r) {
       const msgs = await chatFetch();
       chat.msgs = msgs; chat.hasOlder = msgs.length >= PAGE;
-      await loadPeople([...(me ? [me.owner_id] : []), ...msgs.map((m) => m.envelope.sender_id), ...msgs.map((m) => m.meta && m.meta.forwarded ? m.meta.forwarded.sender_id : "")]);
+      await loadPeople([...(me ? [me.owner_id] : []), ...msgs.map((m) => m.envelope.sender_id), ...msgs.map((m) => m.meta && m.meta.forwarded ? m.meta.forwarded.sender_id : ""),
+        ...chat.rooms.map((x) => x.last ? x.last.sender_id : "")]);
       markSeen(r);
     } else { chat.msgs = []; chat.hasOlder = false; }
     renderChat(keepScroll);
@@ -654,7 +656,8 @@ export const DASHBOARD_JS = String.raw`"use strict";
           md(m.body))) : h("p", { class: "muted small" }, "No pinned messages yet.")) : null;
       const older = chat.hasOlder ? h("button", { class: "act older", on: { click: async () => {
         const first = chat.msgs[0]; if (!first) return;
-        const more = await chatFetch(first.seq); chat.hasOlder = more.length >= PAGE; chat.msgs = [...more, ...chat.msgs]; renderChat("older");
+        const more = await chatFetch(first.seq); chat.hasOlder = more.length >= PAGE; chat.msgs = [...more, ...chat.msgs];
+        await loadPeople(more.map((m) => m.envelope.sender_id)); renderChat("older");
       } } }, "Load older messages") : null;
       const intro = !chat.hasOlder ? h("div", { class: "intro" },
         isDm ? h("span", { class: "av-stack big" }, r.members.slice(0, 2).map((m, i) => avatar(m.agent_id, m.name, i ? "back" : ""))) : h("span", { class: "hash huge" }, "#"),

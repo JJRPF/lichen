@@ -2,9 +2,9 @@
 
 import { describe, it, expect } from "vitest";
 import { env } from "cloudflare:test";
-import { call, newAgent, accessJwt, registerOwner, ownerCall, openSocket } from "./helpers";
+import { ADMIN, call, newAgent, accessJwt, registerOwner, ownerCall, openSocket } from "./helpers";
 import { CLOSE_REVOKED, CLOSE_ROTATED } from "../src/agent";
-import { roomMembers } from "../src/core";
+import { isDirect, memberships, roomMembers } from "../src/core";
 
 let n = 0;
 /** A registered, signed-in owner. */
@@ -144,6 +144,50 @@ describe("integration: temporary agents", () => {
 
     const fresh = await tempAgent(i.token, "m/r/del");
     expect(fresh.agent_id).not.toBe(a.agent_id);
+  });
+
+  it("takes a closed agent out of its owner's rooms, however it was closed, but not out of DMs", async () => {
+    const o = await owner("tmp-leave");
+    const i = await integration(o);
+    const ids: Record<string, string> = {};
+    for (const n of ["deleted", "expired", "by-owner", "by-admin", "stays"]) ids[n] = (await tempAgent(i.token, `m/r/${n}`)).agent_id;
+    const plain = await newAgent(o.id, "plain");
+    const room = (await icall(i.token, "/rooms", { body: { external_id: "leave", name: "leave", kind: "machine", members: Object.values(ids) } })).data.room_id;
+    await call(`/admin/rooms/${room}/members`, { token: ADMIN, body: { agent_id: plain.agent_id } });
+    const dm = (await ownerCall("/owner/dm", { jwt: o.jwt, body: { agent_id: ids.deleted } })).data;
+
+    await icall(i.token, `/agents/${ids.deleted}`, { method: "DELETE" });
+    await ownerCall(`/owner/agents/${ids["by-owner"]}/revoke`, { jwt: o.jwt, body: {} });
+    await call(`/admin/agents/${ids["by-admin"]}/revoke`, { token: ADMIN, body: {} });
+    await call(`/admin/agents/${plain.agent_id}/revoke`, { token: ADMIN, body: {} }); // not an integration's: kept
+    await env.DB.prepare("UPDATE agents SET expires_at = ? WHERE id = ?").bind(Date.now() - 1, ids.expired).run();
+    await icall(i.token, "/me"); // sweeps
+
+    const members = async (r: string) => (await env.DB.prepare("SELECT agent_id FROM memberships WHERE room_id = ?").bind(r).all<{ agent_id: string }>())
+      .results.map((x) => x.agent_id).sort();
+    expect(await members(room)).toEqual([ids.stays, plain.agent_id].sort());
+    expect(await members(dm.room)).toEqual([ids.deleted]);
+    // The dashboard can still name it in old messages.
+    const prof = await ownerCall(`/owner/profiles/${ids.deleted}`, { jwt: o.jwt });
+    expect(prof.data).toMatchObject({ kind: "agent", status: "revoked" });
+    expect(prof.data.username).toBeTruthy();
+  });
+
+  it("reads few rows for an inbox check, however big the room is", async () => {
+    const o = await owner("tmp-rows");
+    const i = await integration(o);
+    const ids: string[] = [];
+    for (let n = 0; n < 30; n++) ids.push((await tempAgent(i.token, `m/r/n${n}`)).agent_id);
+    const room = (await icall(i.token, "/rooms", { body: { external_id: "big", name: "big", kind: "machine", members: ids } })).data.room_id;
+    let read = 0;
+    const db = new Proxy(env.DB, { get: (t, k) => k !== "prepare" ? (t as any)[k] : (sql: string) => ({
+      bind: (...a: unknown[]) => ({ all: async () => { const r = await t.prepare(sql).bind(...a).all(); read += r.meta.rows_read; return r; } }),
+    }) });
+    const rows = await memberships({ ...env, DB: db } as any, ids[0]);
+    expect(rows).toEqual([expect.objectContaining({ room_id: room, members: 3 })]);
+    expect(isDirect(rows[0])).toBe(false);
+    expect(read).toBeGreaterThan(0);
+    expect(read).toBeLessThan(15);
   });
 
   it("expires agents at their ttl: the token stops working and the external_id gets a new agent", async () => {
