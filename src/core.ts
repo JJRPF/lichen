@@ -80,11 +80,14 @@ export const ownerHub = (env: Env, ownerId: string) => env.AGENT.get(env.AGENT.i
 
 export interface MembershipRow {
   room_id: string; name: string; kind: string; role: string; can_manage: number; last_read_seq: number;
-  human_owner: string | null; archived_at: number | null; join_policy: string; members: number;
+  human_owner: string | null; archived_at: number | null; join_policy: string;
+  /** Active members, counted only up to 3: enough for isDirect, and it runs on every inbox read. */
+  members: number;
 }
 
 const MEMBERSHIP_COLS = `m.room_id, r.name, r.kind, m.role, m.can_manage, m.last_read_seq, r.human_owner, r.archived_at, r.join_policy,
-  (SELECT COUNT(*) FROM memberships x JOIN agents ax ON ax.id = x.agent_id WHERE x.room_id = m.room_id AND ax.status = 'active') AS members`;
+  (SELECT COUNT(*) FROM (SELECT 1 FROM memberships x JOIN agents ax ON ax.id = x.agent_id
+    WHERE x.room_id = m.room_id AND ax.status = 'active' LIMIT 3)) AS members`;
 
 /** Every message in a DM, a human↔agent DM, or a two-member room is "direct". */
 export const isDirect = (r: { kind: string; human_owner: string | null; members: number }) =>
